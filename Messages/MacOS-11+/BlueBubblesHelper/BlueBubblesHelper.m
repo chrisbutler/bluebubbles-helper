@@ -1007,6 +1007,7 @@ static NSMutableDictionary *handleAvailabilityStatuses;
 # pragma mark Message Actions
 
 - (void)sendMessageToChat:(NSString *)chatGuid newConversationObject:(CKConversation *)convo withData:(NSDictionary *)data transaction:(NSString *)transaction {
+    BOOL validateOnly = [data[@"_validateOnly"] isEqual:@YES];
     // not creating a new chat (use existing guid)
     if (convo == nil) {
         convo = [self getCKConversationFromGuid:chatGuid transaction:transaction];
@@ -1020,6 +1021,10 @@ static NSMutableDictionary *handleAvailabilityStatuses;
         CKMediaObject *mediaObject = [[CKMediaObjectManager sharedInstance] mediaObjectWithFileURL:fileUrl filename:nil transcoderUserInfo:nil];
         CKComposition* composition = [CKComposition audioCompositionWithMediaObject:mediaObject];
         IMMessage* newMessage = [convo messageWithComposition:composition];
+        if (validateOnly) {
+            [[NetworkController sharedInstance] sendMessage:@{@"transactionId":transaction, @"validated":@YES, @"messageCreated":@([newMessage guid] != nil)}];
+            return;
+        }
         [convo sendMessage:newMessage newComposition:YES];
         [[NetworkController sharedInstance] sendMessage: @{@"transactionId": transaction, @"identifier": [newMessage guid]}];
         return;
@@ -1053,7 +1058,9 @@ static NSMutableDictionary *handleAvailabilityStatuses;
                     } range:NSMakeRange(0, [[messageStr string] length])];
                 }
                 // TODO probably need to combine back-to-back attributed strings into one, cannot append
-                composition = [composition compositionByAppendingText:[messageStr copy]];
+                if ([messageStr length] > 0) {
+                    composition = [composition compositionByAppendingText:[messageStr copy]];
+                }
             }
         }
     } else {
@@ -1069,16 +1076,26 @@ static NSMutableDictionary *handleAvailabilityStatuses;
         // Attachments will not have the message parameter provided, so set an empty string
         NSString *message = (data[@"message"] && data[@"message"] != [NSNull null]) ? data[@"message"] : @"";
         NSAttributedString *attributedString = [[NSAttributedString alloc] initWithString: message];
-        composition = [composition compositionByAppendingText:attributedString];
+        // Current ChatKit reads characterAtIndex:0 inside this method. An
+        // attachment with no caption must keep its media composition untouched.
+        if ([attributedString length] > 0) {
+            composition = [composition compositionByAppendingText:attributedString];
+        }
     }
     
     // Effects
     if (data[@"effectId"] && data[@"effectId"] != [NSNull null] && [data[@"effectId"] length] != 0) {
         [composition setExpressiveSendStyleID:data[@"effectId"]];
     }
-    
     IMMessage* newMessage = [convo messageWithComposition:composition];
     
+    // The diagnostic path constructs the native composition/message but never
+    // invokes a send selector. This lets protocol changes be tested locally.
+    if (validateOnly) {
+        [[NetworkController sharedInstance] sendMessage:@{@"transactionId":transaction, @"validated":@YES, @"messageCreated":@([newMessage guid] != nil)}];
+        return;
+    }
+
     // Replies (macOS 13+)
     // TODO FIX ISSUE OF REPLYING TO EXISTING THREAD ON MULTIPART MSG SHOWS ON THE FIRST PART NOT ON THE SPECIFIED ONE
     if (data[@"selectedMessageGuid"] && data[@"selectedMessageGuid"] != [NSNull null]) {
@@ -1362,6 +1379,10 @@ static NSMutableDictionary *handleAvailabilityStatuses;
         [self getAccountInfoWithTransaction:transaction];
     } else if ([event isEqualToString:@"modify-active-alias"]) {
         [self changeActiveAliasToAddress:data[@"alias"] transaction:transaction];
+    } else if ([event isEqualToString:@"validate-attachment"]) {
+        NSMutableDictionary *validationData = [data mutableCopy];
+        validationData[@"_validateOnly"] = @YES;
+        [self sendMessageToChat:chatGuid newConversationObject:nil withData:validationData transaction:transaction];
     } else if ([event isEqualToString:@"send-message"] || [event isEqualToString:@"send-attachment"] || [event isEqualToString:@"send-multipart"]) {
         [self sendMessageToChat:chatGuid newConversationObject:nil withData:data transaction:transaction];
     } else if ([event isEqualToString:@"send-reaction"]) {
